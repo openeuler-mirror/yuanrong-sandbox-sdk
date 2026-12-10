@@ -10,6 +10,7 @@ import os
 import ssl
 import threading
 import unittest
+import uuid
 from typing import ClassVar
 from unittest import mock
 
@@ -649,6 +650,35 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(second_task, timeout=2)
         await client._close_shared_http_client()
 
+    async def test_response_without_flow_credits_expires(self):
+        websocket = _FrameWebSocket()
+        websocket.feed(hello_frame(resumable=True))
+        websocket.feed(
+            {
+                "type": "http_req",
+                "id": "response-without-window",
+                "method": "GET",
+                "path": "/events",
+                "headers": [],
+                "body": "",
+            }
+        )
+        client = TunnelClient(
+            upstream=f"127.0.0.1:{self.server.server_port}", ping_interval=60
+        )
+        with mock.patch.dict(os.environ, {"YR_TUNNEL_HTTP_TIMEOUT": "0.05"}):
+            proxy = asyncio.create_task(client._proxy_loop(websocket))
+            try:
+                frame = await asyncio.wait_for(websocket.sent.get(), timeout=2)
+                self.assertEqual(frame["type"], "http_resp_begin")
+                frame = await asyncio.wait_for(websocket.sent.get(), timeout=2)
+                self.assertEqual(frame["type"], "error")
+                self.assertFalse(client._resume_state["response_credits"])
+            finally:
+                client._stopping.set()
+                websocket.close_input()
+                await asyncio.wait_for(proxy, timeout=1)
+
     async def test_response_keeps_raw_gzip_and_duplicate_set_cookie(self):
         websocket = _FrameWebSocket()
         websocket.feed(
@@ -849,6 +879,110 @@ class TunnelClientHeartbeatTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(websocket.closed.wait(), timeout=1)
         with self.assertRaisesRegex(asyncio.TimeoutError, "heartbeat"):
             await asyncio.wait_for(proxy_task, timeout=1)
+
+
+class TunnelClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_close_aborts_transport(self):
+        websocket = _FrameWebSocket()
+        websocket.transport = mock.Mock()
+        close_cancelled = asyncio.Event()
+
+        async def stalled_close():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                close_cancelled.set()
+
+        websocket.close = stalled_close
+        client = TunnelClient(upstream="127.0.0.1:1")
+        with mock.patch.object(tunnel_client, "_CLOSE_TIMEOUT", 0.02):
+            await asyncio.wait_for(client._close_websocket(websocket), timeout=1)
+        websocket.transport.abort.assert_called_once()
+        self.assertTrue(close_cancelled.is_set())
+
+    async def test_receiver_send_failure_does_not_wait_for_reconnect(self):
+        websocket = _FrameWebSocket()
+
+        async def failed_send(_message):
+            raise tunnel_client.ws_exc.ConnectionClosed(None, None)
+
+        websocket.send = failed_send
+        websocket.feed({"type": "ping", "id": "peer-ping"})
+        client = TunnelClient(upstream="127.0.0.1:1", ping_interval=60)
+        await asyncio.wait_for(client._proxy_loop(websocket), timeout=1)
+
+    async def test_heartbeat_stops_receiver_blocked_in_control_send(self):
+        websocket = _FrameWebSocket()
+        send_started = asyncio.Event()
+
+        async def stalled_send(_message):
+            send_started.set()
+            await asyncio.Event().wait()
+
+        websocket.send = stalled_send
+        websocket.feed({"type": "ping", "id": "peer-ping"})
+        client = TunnelClient(
+            upstream="127.0.0.1:1", ping_interval=0.02, ping_timeout=0.02
+        )
+        proxy = asyncio.create_task(client._proxy_loop(websocket))
+        await asyncio.wait_for(send_started.wait(), timeout=1)
+        with self.assertRaisesRegex(asyncio.TimeoutError, "heartbeat"):
+            await asyncio.wait_for(proxy, timeout=1)
+        self.assertTrue(websocket.closed.is_set())
+
+    async def test_external_session_cancellation_is_preserved(self):
+        websocket = _FrameWebSocket()
+        client = TunnelClient(upstream="127.0.0.1:1", ping_interval=60)
+        proxy = asyncio.create_task(client._proxy_loop(websocket))
+        await asyncio.sleep(0)
+        proxy.cancel("external shutdown")
+        with self.assertRaises(asyncio.CancelledError):
+            await proxy
+
+    async def test_missing_request_body_times_out_and_closes_upstream(self):
+        upstream_closed = asyncio.Event()
+
+        async def upstream(reader, writer):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                self.assertEqual(await reader.read(), b"")
+                upstream_closed.set()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        websocket = _FrameWebSocket()
+        websocket.feed(hello_frame(resumable=True))
+        websocket.feed(
+            {
+                "type": "http_req_begin",
+                "id": str(uuid.uuid4()),
+                "method": "POST",
+                "path": "/messages",
+                "headers": [],
+                "content_length": 81363,
+            }
+        )
+        client = TunnelClient(
+            upstream=f"127.0.0.1:{server.sockets[0].getsockname()[1]}",
+            ping_interval=60,
+        )
+        with mock.patch.dict(os.environ, {"YR_TUNNEL_HTTP_TIMEOUT": "0.05"}):
+            proxy = asyncio.create_task(client._proxy_loop(websocket))
+            try:
+                while True:
+                    frame = await asyncio.wait_for(websocket.sent.get(), timeout=2)
+                    if frame["type"] == "error":
+                        break
+                self.assertIn("request body stalled", frame["message"])
+                await asyncio.wait_for(upstream_closed.wait(), timeout=1)
+            finally:
+                client._stopping.set()
+                websocket.close_input()
+                await asyncio.wait_for(proxy, timeout=1)
+                server.close()
+                await server.wait_closed()
 
 
 class TunnelClientConfigurationTests(unittest.TestCase):

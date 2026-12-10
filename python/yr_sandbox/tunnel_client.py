@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 _RECONNECT_DELAY = 1.0
 _PING_INTERVAL = 20.0
 _PING_TIMEOUT = 10.0
+_CLOSE_TIMEOUT = 5.0
 _ROUTE_404_WARNING_THRESHOLD = 5
 _ROUTE_404_WARNING_INTERVAL = 10
 _COMPLETED_FRAME_TTL = 300.0
@@ -269,7 +270,9 @@ class TunnelClient:
         """Signal the tunnel client to stop and wait for the thread."""
         self._stopping.set()
         if self._loop is not None and self._loop.is_running() and self._ws is not None:
-            fut = asyncio.run_coroutine_threadsafe(self._ws.close(), self._loop)
+            fut = asyncio.run_coroutine_threadsafe(
+                self._close_websocket(self._ws), self._loop
+            )
             try:
                 fut.result(timeout=2)
             except Exception:
@@ -344,6 +347,24 @@ class TunnelClient:
                 self._http_client = None
             self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             self._loop.close()
+
+    async def _close_websocket(self, ws) -> None:
+        close_task = asyncio.create_task(ws.close())
+        try:
+            done, _ = await asyncio.wait({close_task}, timeout=_CLOSE_TIMEOUT)
+            if not done:
+                self._log_reconnect(
+                    logging.WARNING,
+                    "TunnelClient close timed out; aborting transport",
+                )
+        finally:
+            # close_timeout doesn't cover websockets' write-buffer drain.
+            # Abort before cancellation so both send() and recv() can finish.
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                transport.abort()
+            close_task.cancel()
+            await asyncio.gather(close_task, return_exceptions=True)
 
     async def _close_shared_http_client(self) -> None:
         if self._http_client is None:
@@ -450,6 +471,7 @@ class TunnelClient:
                             response_state["ready"].clear()
                         self._ws = None
                         self._connected.clear()
+                        await self._close_websocket(ws)
                     if self._stopping.is_set():
                         await self._close_shared_http_client()
                         return
@@ -529,6 +551,10 @@ class TunnelClient:
             yield client
 
     async def _proxy_loop(self, ws, http_ssl_context=None) -> None:
+        # Heartbeat shutdown cancels only this session, never the reconnect task.
+        await asyncio.create_task(self._proxy_session(ws, http_ssl_context))
+
+    async def _proxy_session(self, ws, http_ssl_context=None) -> None:
         """Relay rrt tunnel frames to/from the upstream HTTP service.
 
         RRT's tunnel server (Port A) keeps metadata and small bodies in JSON
@@ -567,6 +593,10 @@ class TunnelClient:
         pong_received = asyncio.Event()
         pending_ping_id: str | None = None
         heartbeat_timed_out = asyncio.Event()
+        receive_exiting = asyncio.Event()
+        receive_task = asyncio.current_task()
+        heartbeat_cancel = object()
+        http_timeout = _http_timeout_for_tunnel()
         negotiated_protocol_version = 1
         negotiated_stream_chunk = self._max_stream_chunk
         negotiated_max_inflight = self._max_inflight
@@ -575,39 +605,37 @@ class TunnelClient:
         negotiated_max_ws_message_size = self._max_ws_message_size
         negotiated_resumable = True
 
+        async def send_message(message) -> None:
+            # The receiver must exit on send failure. Waiting for its own next
+            # connection would prevent _connect_loop from ever reconnecting.
+            if asyncio.current_task() is receive_task:
+                async with send_lock:
+                    await ws.send(message)
+                return
+            while not self._stopping.is_set():
+                await asyncio.wait_for(
+                    resume_state["ws_ready"].wait(), timeout=http_timeout.write
+                )
+                current_ws = self._ws or ws
+                try:
+                    async with send_lock:
+                        if self._ws is not None and current_ws is not self._ws:
+                            continue
+                        await current_ws.send(message)
+                    return
+                except ws_exc.ConnectionClosed:
+                    if self._ws is None or self._ws is current_ws:
+                        resume_state["ws_ready"].clear()
+            raise asyncio.CancelledError
+
         async def send_frame(obj: dict) -> None:
-            # websockets does not allow concurrent send() from multiple tasks;
-            # serialize since http_req frames are handled on their own tasks.
             raw = json.dumps(obj)
             if len(raw.encode("utf-8")) > _CONTROL_WS_MESSAGE_BYTES:
                 raise ProtocolError("tunnel control frame exceeds 8 MiB limit")
-            while not self._stopping.is_set():
-                await resume_state["ws_ready"].wait()
-                current_ws = self._ws or ws
-                try:
-                    async with send_lock:
-                        if self._ws is not None and current_ws is not self._ws:
-                            continue
-                        await current_ws.send(raw)
-                    return
-                except ws_exc.ConnectionClosed:
-                    resume_state["ws_ready"].clear()
-            raise asyncio.CancelledError
+            await send_message(raw)
 
         async def send_binary(envelope: BinaryEnvelope) -> None:
-            encoded = envelope.encode(negotiated_stream_chunk)
-            while not self._stopping.is_set():
-                await resume_state["ws_ready"].wait()
-                current_ws = self._ws or ws
-                try:
-                    async with send_lock:
-                        if self._ws is not None and current_ws is not self._ws:
-                            continue
-                        await current_ws.send(encoded)
-                    return
-                except ws_exc.ConnectionClosed:
-                    resume_state["ws_ready"].clear()
-            raise asyncio.CancelledError
+            await send_message(envelope.encode(negotiated_stream_chunk))
 
         async def heartbeat_loop() -> None:
             nonlocal pending_ping_id
@@ -619,14 +647,17 @@ class TunnelClient:
                 pending_ping_id = uuid.uuid4().hex
                 timestamp = int(time.time() * 1000)
                 pong_received.clear()
-                await send_frame(
-                    {
-                        "type": "ping",
-                        "id": pending_ping_id,
-                        "timestamp": timestamp,
-                    }
-                )
                 try:
+                    await asyncio.wait_for(
+                        send_frame(
+                            {
+                                "type": "ping",
+                                "id": pending_ping_id,
+                                "timestamp": timestamp,
+                            }
+                        ),
+                        timeout=self._ping_timeout,
+                    )
                     await asyncio.wait_for(
                         pong_received.wait(),
                         timeout=self._ping_timeout,
@@ -638,7 +669,13 @@ class TunnelClient:
                         "TunnelClient application heartbeat timed out after %.1fs",
                         self._ping_timeout,
                     )
-                    await ws.close()
+                    try:
+                        await self._close_websocket(ws)
+                    finally:
+                        # recv() may be blocked in flow control rather than on
+                        # the socket, so closing the socket alone isn't enough.
+                        if not receive_exiting.is_set():
+                            receive_task.cancel(heartbeat_cancel)
                     return
 
         def cleanup_completed() -> None:
@@ -748,8 +785,12 @@ class TunnelClient:
                     if response_size > negotiated_max_body_size:
                         raise ProtocolError("response body exceeds tunnel limit")
                     for offset in range(0, len(raw_chunk), negotiated_stream_chunk):
-                        await response_ready.wait()
-                        await credit_queue.get()
+                        await asyncio.wait_for(
+                            response_ready.wait(), timeout=http_timeout.write
+                        )
+                        await asyncio.wait_for(
+                            credit_queue.get(), timeout=http_timeout.write
+                        )
                         chunk = raw_chunk[offset : offset + negotiated_stream_chunk]
                         chunk_offset = response_state["next_offset"]
                         response_state["next_offset"] += len(chunk)
@@ -771,8 +812,9 @@ class TunnelClient:
                     raise ProtocolError("response content length mismatch")
                 response_state["ended"] = True
                 await send_frame({"type": "http_resp_end", "id": rid})
-            finally:
-                pass
+            except BaseException:
+                response_credits.pop(rid, None)
+                raise
 
         async def build_http_resp_frame(client, frame: dict) -> dict | None:
             rid = frame.get("id", "")
@@ -839,7 +881,12 @@ class TunnelClient:
 
             async def request_content():
                 while True:
-                    chunk = await request_queue.get()
+                    try:
+                        chunk = await asyncio.wait_for(
+                            request_queue.get(), timeout=http_timeout.write
+                        )
+                    except asyncio.TimeoutError as exc:
+                        raise asyncio.TimeoutError("Tunnel request body stalled") from exc
                     if chunk is None:
                         return
                     request_state["consumed"] += len(chunk)
@@ -1605,7 +1652,11 @@ class TunnelClient:
                         pong_received.set()
         except ws_exc.ConnectionClosed:
             pass
+        except asyncio.CancelledError as exc:
+            if exc.args != (heartbeat_cancel,):
+                raise
         finally:
+            receive_exiting.set()
             heartbeat_task.cancel()
             await asyncio.gather(heartbeat_task, return_exceptions=True)
             preserve_http = not self._stopping.is_set()
