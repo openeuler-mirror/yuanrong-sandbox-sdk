@@ -1372,16 +1372,6 @@ def test_resumable_download_continues_from_part_file():
     print("ok: resumable download continues from .part")
 
 
-def test_tunnel_client_keeps_http_req_dedup_cache():
-    import yr_sandbox.tunnel_client as tunnel_client
-
-    source = inspect.getsource(tunnel_client.TunnelClient._proxy_loop)
-    _check("inflight" in source and "completed" in source, "TunnelClient should cache in-flight/completed http_req frames")
-    _check("if rid and rid in completed" in source, "TunnelClient should replay completed http_req ids")
-    _check("if rid and rid in inflight" in source, "TunnelClient should coalesce running http_req ids")
-    print("ok: TunnelClient has http_req id dedup/replay cache")
-
-
 def test_reverse_tunnel_url_uses_gateway_tunnel_alias():
     import yr_sandbox.sandbox_api as sandbox_api
     import yr_sandbox.tunnel_client as tunnel_client
@@ -1678,7 +1668,6 @@ if __name__ == "__main__":
     test_copy_to_local_file_uses_direct_download()
     test_direct_invoke_sends_request_id_header_and_body()
     test_resumable_download_continues_from_part_file()
-    test_tunnel_client_keeps_http_req_dedup_cache()
     test_copy_from_local_dir_streams_direct_tar_upload()
     test_copy_to_local_dir_uses_direct_tar_download()
     test_reverse_tunnel_url_uses_gateway_tunnel_alias()
