@@ -596,7 +596,6 @@ class TunnelClient:
         receive_exiting = asyncio.Event()
         receive_task = asyncio.current_task()
         heartbeat_cancel = object()
-        http_timeout = _http_timeout_for_tunnel()
         negotiated_protocol_version = 1
         negotiated_stream_chunk = self._max_stream_chunk
         negotiated_max_inflight = self._max_inflight
@@ -613,9 +612,7 @@ class TunnelClient:
                     await ws.send(message)
                 return
             while not self._stopping.is_set():
-                await asyncio.wait_for(
-                    resume_state["ws_ready"].wait(), timeout=http_timeout.write
-                )
+                await resume_state["ws_ready"].wait()
                 current_ws = self._ws or ws
                 try:
                     async with send_lock:
@@ -785,12 +782,8 @@ class TunnelClient:
                     if response_size > negotiated_max_body_size:
                         raise ProtocolError("response body exceeds tunnel limit")
                     for offset in range(0, len(raw_chunk), negotiated_stream_chunk):
-                        await asyncio.wait_for(
-                            response_ready.wait(), timeout=http_timeout.write
-                        )
-                        await asyncio.wait_for(
-                            credit_queue.get(), timeout=http_timeout.write
-                        )
+                        await response_ready.wait()
+                        await credit_queue.get()
                         chunk = raw_chunk[offset : offset + negotiated_stream_chunk]
                         chunk_offset = response_state["next_offset"]
                         response_state["next_offset"] += len(chunk)
@@ -812,9 +805,8 @@ class TunnelClient:
                     raise ProtocolError("response content length mismatch")
                 response_state["ended"] = True
                 await send_frame({"type": "http_resp_end", "id": rid})
-            except BaseException:
-                response_credits.pop(rid, None)
-                raise
+            finally:
+                pass
 
         async def build_http_resp_frame(client, frame: dict) -> dict | None:
             rid = frame.get("id", "")
@@ -881,12 +873,11 @@ class TunnelClient:
 
             async def request_content():
                 while True:
-                    try:
-                        chunk = await asyncio.wait_for(
-                            request_queue.get(), timeout=http_timeout.write
-                        )
-                    except asyncio.TimeoutError as exc:
-                        raise asyncio.TimeoutError("Tunnel request body stalled") from exc
+                    # A departing session may be cancelled before its EOF
+                    # sentinel enters a full queue. The received end survives.
+                    if request_state["ended"] and request_queue.empty():
+                        return
+                    chunk = await request_queue.get()
                     if chunk is None:
                         return
                     request_state["consumed"] += len(chunk)
